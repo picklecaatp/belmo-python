@@ -1,27 +1,34 @@
 #!/usr/bin/env python3
 """信息发布 Web 服务 — 纯 Python 标准库，零第三方依赖，SQLite 持久化。
 
-路由（开放接口，无需任何鉴权）
-  GET  /                       暗黑风格信息发布页面（支持搜索）
-  GET  /api/posts?q=&category= 信息列表（置顶优先，时间倒序）
-  GET  /api/posts/{id}         单条信息
-  POST /api/posts              发布：JSON 或表单（title, content, category, author, pinned）
-  PATCH|PUT /api/posts/{id}    修改（同上字段，任意子集）
-  DELETE /api/posts/{id}       删除
-  GET  /healthz, /health       {"status": "ok"}
+路由
+  公开（无需鉴权）
+    GET  /                       暗黑风格信息发布页面（支持搜索）
+    GET  /api/posts?q=&category= 信息列表（置顶优先，时间倒序）
+    GET  /api/posts/{id}         单条信息
+    GET  /healthz, /health       {"status": "ok"}
+    GET  /api/config             功能开关（是否已配置管理员密钥）
+    POST /api/admin/login        校验管理员密钥（成功返回 200，并下发 HttpOnly Cookie）
+    POST /api/admin/logout       清除管理员 Cookie
+  仅管理员（需 ADMIN_KEY，支持 Authorization: Bearer、X-Admin-Key 或 Cookie）
+    POST /api/posts              发布：JSON 或表单（title, content, category, author, pinned）
+    PATCH|PUT /api/posts/{id}    修改（同上字段，任意子集）
+    DELETE /api/posts/{id}       删除
 
 环境变量
   PORT         监听端口（默认 8080）
   DB_PATH      SQLite 文件路径（默认 ./data.db，目录不存在会自动创建）
+  ADMIN_KEY    管理员密钥；未配置时所有写入操作返回 503（代码里不存任何密钥）
 """
 
+import hmac
 import json
 import os
 import sqlite3
 import sys
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote_plus
+from urllib.parse import parse_qs, quote, unquote, unquote_plus
 
 PORT = int(os.environ.get("PORT", "8080"))
 HOST = os.environ.get("HOST", "0.0.0.0")
@@ -32,14 +39,18 @@ MAX_CONTENT = 8000
 MAX_CATEGORY = 40
 MAX_AUTHOR = 40
 
+ADMIN_KEY = os.environ.get("ADMIN_KEY", "").strip()
+ADMIN_COOKIE = "belmo_admin"
+
 SEED = {
     "title": "欢迎来到信息发布板",
     "content": (
         "这是运行在 Belmo 免费档上的一条示例信息，数据存放在 SQLite 数据库里。\n\n"
-        "- 在上方表单填写标题与正文即可发布，支持换行和简单 Markdown：**加粗**、*斜体*、`代码`、[链接](https://belmo.io)\n"
+        "- 浏览、搜索、接口读取对所有人开放，无需登录\n"
+        "- 发布、编辑、删除、置顶仅限管理员：点开上方「发布信息」并输入管理员密钥后才会出现这些操作\n"
         "- 可以给信息选分类、署名，也可以置顶重要的公告\n"
-        "- 每张卡片右上角可以直接编辑或删除，顶部搜索框按关键字过滤\n\n"
-        "服务只用 Python 标准库，零第三方依赖；`GET /api/posts` 提供 JSON 接口。"
+        "- 正文支持换行和简单 Markdown：**加粗**、*斜体*、`代码`、[链接](https://belmo.io)\n\n"
+        "服务只用 Python 标准库，零第三方依赖；`GET /api/posts` 提供公开的 JSON 接口。"
     ),
     "category": "公告",
     "author": "系统",
@@ -216,6 +227,14 @@ PAGE = r"""<!DOCTYPE html>
   #composer.open{opacity:1;padding-top:20px;padding-bottom:20px;border-color:var(--line)}
   .compose .msg{margin:8px 2px 0;min-height:0}
   .compose .msg:empty{display:none}
+  .adminbar{display:flex;align-items:center;gap:10px;margin:0 0 14px}
+  .adminbadge{font-size:12px;color:var(--ok);background:rgba(63,185,80,.12);border:1px solid rgba(63,185,80,.35);
+    border-radius:999px;padding:2px 10px;font-weight:600}
+  .authbox{margin-top:10px;padding:14px 16px;border:1px solid var(--line);border-radius:14px;
+    background:linear-gradient(180deg,var(--panel),var(--panel-2));box-shadow:0 12px 30px rgba(0,0,0,.32)}
+  .authrow{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .authrow input{flex:1;min-width:180px}
+  .authbox .msg{margin:8px 0 0}
   label{display:block;font-size:12.5px;color:var(--muted);margin:0 0 6px}
   input,textarea,select{width:100%;background:#0b1119;border:1px solid var(--line);color:var(--text);border-radius:10px;
     padding:10px 12px;font:inherit;outline:none;transition:border-color .15s,box-shadow .15s,background .15s}
@@ -296,12 +315,26 @@ PAGE = r"""<!DOCTYPE html>
   </header>
   <p class="sub">纯 Python 标准库 · SQLite 持久化 · 零第三方依赖</p>
 
+  <div class="adminbar" id="adminbar" hidden>
+    <span class="adminbadge">管理员模式</span>
+    <button class="icon" id="logout" type="button">退出管理员</button>
+  </div>
+
   <div class="compose">
     <button type="button" class="compose-toggle" id="composeToggle" aria-expanded="false" aria-controls="composer">
       <span class="plus" aria-hidden="true">+</span>
       <span id="formtitle">发布信息</span>
-      <span class="cta" id="composeHint">点开填写标题与正文</span>
+      <span class="cta" id="composeHint">点击输入管理员密钥</span>
     </button>
+    <div class="authbox" id="authbox" hidden>
+      <p class="hint" style="margin:0 0 10px">发布、编辑、删除、置顶仅限管理员。输入管理员密钥后进入管理模式。</p>
+      <div class="authrow">
+        <input type="password" id="adminkey" placeholder="管理员密钥" autocomplete="current-password">
+        <button class="btn" id="authbtn" type="button">进入</button>
+        <button class="btn ghost" id="authcancel" type="button">取消</button>
+      </div>
+      <div class="msg" id="authmsg"></div>
+    </div>
     <div class="msg" id="msg" role="status" aria-live="polite"></div>
     <section class="panel" id="composer">
     <form id="form">
@@ -345,12 +378,13 @@ PAGE = r"""<!DOCTYPE html>
   <div id="posts"><div class="empty">加载中…</div></div>
 
   <details class="apidoc">
-    <summary>HTTP 推送接口（curl 示例）</summary>
-    <p class="hint">无需鉴权，任何脚本、Webhook 或命令行都可以直接推送信息：</p>
+    <summary>HTTP 接口（curl 示例 · 写入需管理员密钥）</summary>
+    <p class="hint">读取公开；发布、修改、删除需在请求头带上管理员密钥（<code>X-Admin-Key</code> 或 <code>Authorization: Bearer</code>）：</p>
     <pre><code>curl -X POST <span class="base">/api/posts</span> \
   -H 'Content-Type: application/json' \
+  -H 'X-Admin-Key: 你的管理员密钥' \
   -d '{"title":"服务器告警","content":"磁盘使用率 92%","category":"告警"}'</code></pre>
-    <p class="hint">也支持表单格式：<code>curl -X POST …/api/posts -d 'title=标题&amp;content=正文&amp;category=公告'</code></p>
+    <p class="hint">表单格式相同：<code>curl -X POST …/api/posts -H 'X-Admin-Key: …' -d 'title=标题&amp;content=正文&amp;category=公告'</code></p>
     <p class="hint">读取：<code>GET /api/posts?q=关键字</code> · 修改：<code>PATCH /api/posts/{id}</code> · 删除：<code>DELETE /api/posts/{id}</code> · 健康检查：<code>GET /healthz</code></p>
   </details>
 </div>
@@ -359,6 +393,11 @@ PAGE = r"""<!DOCTYPE html>
 const $ = (id) => document.getElementById(id);
 let editingId = null;
 let postsCache = [];
+const ADMIN_STORE = 'belmoAdminKey';
+let adminKey = '';
+try { adminKey = localStorage.getItem(ADMIN_STORE) || ''; } catch (e) { adminKey = ''; }
+let isAdmin = false;
+let bootingAdmin = false;
 
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g,
   c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -383,7 +422,18 @@ function setMsg(text, kind){
   el.className = 'msg' + (kind ? ' ' + kind : '');
 }
 function jsonHeaders(){
-  return {'Content-Type': 'application/json'};
+  const h = {'Content-Type': 'application/json'};
+  if (adminKey) h['X-Admin-Key'] = adminKey;
+  return h;
+}
+
+function dropAdminState(){
+  isAdmin = false;
+  adminKey = '';
+  try { localStorage.removeItem(ADMIN_STORE); } catch (e) {}
+  $('adminbar').hidden = true;
+  $('authbox').hidden = true;
+  renderPosts();
 }
 
 function renderPosts(){
@@ -406,10 +456,10 @@ function renderPosts(){
           '<span>· #' + p.id + '</span>' +
           (p.updated_at && p.updated_at !== p.created_at ? '<span>· 已修改</span>' : '') +
         '</div>' +
-      '</div><div class="acts">' +
+      '</div>' + (isAdmin ? '<div class="acts">' +
         '<button class="icon" data-edit="' + p.id + '">编辑</button>' +
         '<button class="icon del" data-del="' + p.id + '">删除</button>' +
-      '</div></header>' +
+      '</div>' : '') + '</header>' +
       '<div class="content">' + renderContent(p.content) + '</div>' +
     '</article>';
   }).join('');
@@ -431,9 +481,13 @@ async function loadPosts(){
 const composer = $('composer');
 const composeToggle = $('composeToggle');
 
+function composerHint(){
+  return isAdmin ? '点开填写标题与正文' : '点击输入管理员密钥';
+}
+
 function openComposer(){
   composeToggle.setAttribute('aria-expanded', 'true');
-  $('composeHint').textContent = '点击收起';
+  $('composeHint').textContent = isAdmin ? '点击收起' : '';
   if (composer.classList.contains('open') && composer.style.maxHeight === 'none') return;
   composer.classList.add('open');
   composer.style.maxHeight = composer.scrollHeight + 'px';
@@ -447,7 +501,7 @@ function openComposer(){
 
 function closeComposer(){
   composeToggle.setAttribute('aria-expanded', 'false');
-  $('composeHint').textContent = '点开填写标题与正文';
+  $('composeHint').textContent = composerHint();
   if (!composer.classList.contains('open')) return;
   composer.style.maxHeight = composer.scrollHeight + 'px';
   void composer.offsetHeight;
@@ -455,9 +509,74 @@ function closeComposer(){
   composer.style.maxHeight = '0px';
 }
 
+async function verifyAdmin(key){
+  const r = await fetch('/api/admin/login', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({key: key})
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+  return true;
+}
+
+async function enterAdmin(){
+  const key = $('adminkey').value.trim();
+  if (!key){
+    $('authmsg').textContent = '请输入管理员密钥';
+    $('authmsg').className = 'msg err';
+    return;
+  }
+  $('authbtn').disabled = true;
+  $('authmsg').textContent = '验证中…';
+  $('authmsg').className = 'msg';
+  try{
+    await verifyAdmin(key);
+    adminKey = key;
+    isAdmin = true;
+    try { localStorage.setItem(ADMIN_STORE, key); } catch (e) {}
+    $('adminkey').value = '';
+    $('authmsg').textContent = '';
+    $('authmsg').className = 'msg';
+    $('authbox').hidden = true;
+    $('adminbar').hidden = false;
+    renderPosts();
+    openComposer();
+    setMsg('已进入管理员模式', 'ok');
+  }catch(err){
+    $('authmsg').textContent = '验证失败：' + (err.message === 'HTTP 503' ? '服务端未配置 ADMIN_KEY' : err.message);
+    $('authmsg').className = 'msg err';
+  }finally{
+    $('authbtn').disabled = false;
+  }
+}
+
+async function logoutAdmin(){
+  try { await fetch('/api/admin/logout', {method: 'POST'}); } catch (e) {}
+  dropAdminState();
+  resetForm();
+  setMsg('已退出管理员模式', '');
+}
+
 composeToggle.addEventListener('click', () => {
+  if (!isAdmin){
+    $('authbox').hidden = false;
+    $('adminkey').focus();
+    return;
+  }
   if (composer.classList.contains('open')) closeComposer(); else openComposer();
 });
+
+$('authbtn').addEventListener('click', enterAdmin);
+$('authcancel').addEventListener('click', () => {
+  $('authbox').hidden = true;
+  $('adminkey').value = '';
+  $('authmsg').textContent = '';
+});
+$('adminkey').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter'){ e.preventDefault(); enterAdmin(); }
+});
+$('logout').addEventListener('click', logoutAdmin);
 
 function resetForm(collapse = true){
   editingId = null;
@@ -491,7 +610,10 @@ async function submitForm(e){
       body: JSON.stringify(payload)
     });
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+    if (!r.ok){
+      if (r.status === 401 || r.status === 503) dropAdminState();
+      throw new Error(data.error || ('HTTP ' + r.status));
+    }
     setMsg(editingId ? '已保存 ✓' : '已发布 ✓', 'ok');
     resetForm();
     await loadPosts();
@@ -522,9 +644,10 @@ function startEdit(id){
 async function removePost(id){
   if (!confirm('确定删除这条信息？')) return;
   try{
-    const r = await fetch('/api/posts/' + id, {method: 'DELETE'});
+    const r = await fetch('/api/posts/' + id, {method: 'DELETE', headers: adminKey ? {'X-Admin-Key': adminKey} : {}});
     if (!r.ok && r.status !== 204){
       const d = await r.json().catch(() => ({}));
+      if (r.status === 401 || r.status === 503) dropAdminState();
       throw new Error(d.error || ('HTTP ' + r.status));
     }
     if (String(editingId) === String(id)) resetForm();
@@ -553,7 +676,24 @@ $('posts').addEventListener('click', (e) => {
 });
 const baseEl = document.querySelector('details.apidoc .base');
 if (baseEl) baseEl.textContent = location.origin + '/api/posts';
-loadPosts();
+
+async function bootAdmin(){
+  if (!adminKey) return;
+  bootingAdmin = true;
+  try{
+    await verifyAdmin(adminKey);
+    isAdmin = true;
+    $('adminbar').hidden = false;
+    $('composeHint').textContent = composerHint();
+  }catch(e){
+    adminKey = '';
+    try { localStorage.removeItem(ADMIN_STORE); } catch (err) {}
+  }finally{
+    bootingAdmin = false;
+  }
+}
+
+bootAdmin().finally(loadPosts);
 </script>
 </body>
 </html>
@@ -563,7 +703,7 @@ loadPosts();
 # ---------------------------------------------------------------- handler ---
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "belmo-info-board/1.1"
+    server_version = "belmo-info-board/1.2"
     protocol_version = "HTTP/1.1"
 
     def _send(self, status, body: bytes, content_type="text/plain; charset=utf-8", extra=None):
@@ -581,10 +721,53 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def _json(self, status, obj):
+    def _json(self, status, obj, extra=None):
+        headers = {"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"}
+        if extra:
+            headers.update(extra)
         self._send(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"),
-                   "application/json; charset=utf-8",
-                   {"Cache-Control": "no-store", "Access-Control-Allow-Origin": "*"})
+                   "application/json; charset=utf-8", headers)
+
+    # -- admin auth -------------------------------------------------------
+    def _request_admin_key(self):
+        """从 Authorization: Bearer、X-Admin-Key 或 Cookie 中取管理员密钥。"""
+        auth = self.headers.get("Authorization") or ""
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+            if token:
+                return token
+        header_key = (self.headers.get("X-Admin-Key") or "").strip()
+        if header_key:
+            return header_key
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == ADMIN_COOKIE:
+                return unquote(value).strip()
+        return ""
+
+    def _require_admin(self):
+        """未配置密钥或密钥不符时直接回错误并返回 False。"""
+        if not ADMIN_KEY:
+            self._json(503, {"error": "服务端未配置 ADMIN_KEY，写入功能已关闭"})
+            return False
+        key = self._request_admin_key()
+        if not key or not hmac.compare_digest(key, ADMIN_KEY):
+            self._json(401, {"error": "需要管理员密钥：Authorization: Bearer <key> 或 X-Admin-Key: <key>"},
+                       {"WWW-Authenticate": 'Bearer realm="admin"'})
+            return False
+        return True
+
+    def _login(self):
+        if not ADMIN_KEY:
+            self._json(503, {"ok": False, "error": "服务端未配置 ADMIN_KEY，写入功能已关闭"})
+            return
+        data = self._read_payload() or {}
+        key = str(data.get("key", "")).strip()
+        if key and hmac.compare_digest(key, ADMIN_KEY):
+            cookie = "%s=%s; Path=/; Max-Age=604800; HttpOnly; SameSite=Strict" % (ADMIN_COOKIE, quote(key, safe=""))
+            self._json(200, {"ok": True, "admin": True}, {"Set-Cookie": cookie})
+        else:
+            self._json(401, {"ok": False, "error": "管理员密钥不正确"})
 
     def _read_payload(self):
         """读取请求体：JSON 或 application/x-www-form-urlencoded。返回 dict 或 None。"""
@@ -651,7 +834,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path in ("/healthz", "/health"):
             self._json(200, {"status": "ok"})
         elif path == "/api/config":
-            self._json(200, {"posting_requires_token": False})
+            self._json(200, {"posting_requires_token": True, "admin_configured": bool(ADMIN_KEY)})
         elif path == "/api/posts":
             params = {}
             for part in query.split("&"):
@@ -681,8 +864,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        if path == "/api/admin/login":
+            self._login()
+            return
+        if path == "/api/admin/logout":
+            self._json(200, {"ok": True},
+                       {"Set-Cookie": ADMIN_COOKIE + "=; Path=/; Max-Age=0; SameSite=Strict"})
+            return
         if path != "/api/posts":
             self._json(404, {"error": "not found"})
+            return
+        if not self._require_admin():
             return
         data = self._read_payload()
         if data is None:
@@ -697,6 +889,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json(201, {"post": post})
 
     def _update(self):
+        if not self._require_admin():
+            return
         post_id = self._post_id()
         if post_id is None:
             self._json(400, {"error": "无效的 id"})
@@ -719,6 +913,8 @@ class Handler(BaseHTTPRequestHandler):
     do_PUT = _update
 
     def do_DELETE(self):
+        if not self._require_admin():
+            return
         post_id = self._post_id()
         if post_id is None:
             self._json(400, {"error": "无效的 id"})
@@ -732,7 +928,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(204, b"", extra={
             "Allow": "GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS",
             "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Headers": "Content-Type",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Admin-Key",
             "Access-Control-Allow-Methods": "GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS",
         })
 
