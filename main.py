@@ -201,6 +201,21 @@ PAGE = r"""<!DOCTYPE html>
   .panel{background:linear-gradient(180deg,var(--panel),var(--panel-2));border:1px solid var(--line);border-radius:16px;
     padding:20px;box-shadow:0 16px 40px rgba(0,0,0,.45)}
   .panel h2{font-size:13px;margin:0 0 16px;color:var(--muted);font-weight:600;letter-spacing:1.5px;text-transform:uppercase}
+  .compose-toggle{display:flex;align-items:center;gap:11px;width:100%;margin:0;padding:14px 20px;cursor:pointer;
+    background:linear-gradient(180deg,var(--panel),var(--panel-2));border:1px solid var(--line);border-radius:14px;
+    color:var(--text);font:inherit;font-size:15px;font-weight:600;text-align:left;box-shadow:0 12px 30px rgba(0,0,0,.32);
+    transition:border-color .15s,box-shadow .15s}
+  .compose-toggle:hover{border-color:#33465e}
+  .compose-toggle .plus{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;
+    border-radius:50%;background:rgba(77,163,255,.16);color:var(--accent);font-size:17px;font-weight:500;line-height:1;
+    transition:transform .3s ease,background .2s}
+  .compose-toggle[aria-expanded="true"] .plus{transform:rotate(45deg);background:rgba(77,163,255,.26)}
+  .compose-toggle .cta{margin-left:auto;font-size:12px;color:var(--muted);font-weight:500;white-space:nowrap}
+  #composer{max-height:0;opacity:0;overflow:hidden;padding-top:0;padding-bottom:0;border-color:transparent;
+    transition:max-height .38s cubic-bezier(.4,0,.2,1),opacity .26s ease,padding .38s ease,border-color .3s ease}
+  #composer.open{opacity:1;padding-top:20px;padding-bottom:20px;border-color:var(--line)}
+  .compose .msg{margin:8px 2px 0;min-height:0}
+  .compose .msg:empty{display:none}
   label{display:block;font-size:12.5px;color:var(--muted);margin:0 0 6px}
   input,textarea,select{width:100%;background:#0b1119;border:1px solid var(--line);color:var(--text);border-radius:10px;
     padding:10px 12px;font:inherit;outline:none;transition:border-color .15s,box-shadow .15s,background .15s}
@@ -268,6 +283,7 @@ PAGE = r"""<!DOCTYPE html>
     .wrap{padding:26px 14px 60px}
     .search input{width:100%}
     .tools{width:100%}
+    .compose-toggle .cta{display:none}
     h1{font-size:23px}
   }
 </style>
@@ -280,8 +296,14 @@ PAGE = r"""<!DOCTYPE html>
   </header>
   <p class="sub">纯 Python 标准库 · SQLite 持久化 · 零第三方依赖</p>
 
-  <section class="panel">
-    <h2 id="formtitle">发布信息</h2>
+  <div class="compose">
+    <button type="button" class="compose-toggle" id="composeToggle" aria-expanded="false" aria-controls="composer">
+      <span class="plus" aria-hidden="true">+</span>
+      <span id="formtitle">发布信息</span>
+      <span class="cta" id="composeHint">点开填写标题与正文</span>
+    </button>
+    <div class="msg" id="msg" role="status" aria-live="polite"></div>
+    <section class="panel" id="composer">
     <form id="form">
       <div class="mt">
         <label for="title">标题</label>
@@ -308,11 +330,11 @@ PAGE = r"""<!DOCTYPE html>
       <div class="formfoot">
         <button class="btn" id="submit" type="submit">发布</button>
         <button class="btn ghost" id="cancel" type="button" style="display:none">取消编辑</button>
-        <span class="msg" id="msg"></span>
         <span class="hint" style="margin-left:auto">Ctrl / ⌘ + Enter 快速发布</span>
       </div>
     </form>
-  </section>
+    </section>
+  </div>
 
   <div class="listhead">
     <h2>全部信息 <span class="count" id="count"></span></h2>
@@ -406,13 +428,45 @@ async function loadPosts(){
   }
 }
 
-function resetForm(){
+const composer = $('composer');
+const composeToggle = $('composeToggle');
+
+function openComposer(){
+  composeToggle.setAttribute('aria-expanded', 'true');
+  $('composeHint').textContent = '点击收起';
+  if (composer.classList.contains('open') && composer.style.maxHeight === 'none') return;
+  composer.classList.add('open');
+  composer.style.maxHeight = composer.scrollHeight + 'px';
+  composer.addEventListener('transitionend', function onEnd(e){
+    if (e.propertyName !== 'max-height') return;
+    if (!composer.classList.contains('open')) { composer.removeEventListener('transitionend', onEnd); return; }
+    composer.style.maxHeight = 'none';
+    composer.removeEventListener('transitionend', onEnd);
+  });
+}
+
+function closeComposer(){
+  composeToggle.setAttribute('aria-expanded', 'false');
+  $('composeHint').textContent = '点开填写标题与正文';
+  if (!composer.classList.contains('open')) return;
+  composer.style.maxHeight = composer.scrollHeight + 'px';
+  void composer.offsetHeight;
+  composer.classList.remove('open');
+  composer.style.maxHeight = '0px';
+}
+
+composeToggle.addEventListener('click', () => {
+  if (composer.classList.contains('open')) closeComposer(); else openComposer();
+});
+
+function resetForm(collapse = true){
   editingId = null;
   $('form').reset();
   $('category').value = '公告';
   $('formtitle').textContent = '发布信息';
   $('submit').textContent = '发布';
   $('cancel').style.display = 'none';
+  if (collapse) closeComposer();
 }
 
 async function submitForm(e){
@@ -461,6 +515,7 @@ function startEdit(id){
   $('submit').textContent = '保存修改';
   $('cancel').style.display = 'inline-block';
   setMsg('');
+  openComposer();
   window.scrollTo({top: 0, behavior: 'smooth'});
 }
 
