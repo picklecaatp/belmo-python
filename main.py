@@ -745,13 +745,27 @@ class Handler(BaseHTTPRequestHandler):
                 return unquote(value).strip()
         return ""
 
+    def _drain_body(self):
+        """错误响应前把请求体读完，避免 HTTP/1.1 keep-alive 连接错位。"""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if 0 < length <= 2_000_000:
+            try:
+                self.rfile.read(length)
+            except Exception:
+                pass
+
     def _require_admin(self):
         """未配置密钥或密钥不符时直接回错误并返回 False。"""
         if not ADMIN_KEY:
+            self._drain_body()
             self._json(503, {"error": "服务端未配置 ADMIN_KEY，写入功能已关闭"})
             return False
         key = self._request_admin_key()
         if not key or not hmac.compare_digest(key, ADMIN_KEY):
+            self._drain_body()
             self._json(401, {"error": "需要管理员密钥：Authorization: Bearer <key> 或 X-Admin-Key: <key>"},
                        {"WWW-Authenticate": 'Bearer realm="admin"'})
             return False
@@ -872,6 +886,7 @@ class Handler(BaseHTTPRequestHandler):
                        {"Set-Cookie": ADMIN_COOKIE + "=; Path=/; Max-Age=0; SameSite=Strict"})
             return
         if path != "/api/posts":
+            self._drain_body()
             self._json(404, {"error": "not found"})
             return
         if not self._require_admin():
